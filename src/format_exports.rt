@@ -1,0 +1,24 @@
+//! Allocation-free calls for CPython's one-byte Unicode layout and streams.
+use super::formats;
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rx_diff_line_junk(line: &[u8]) -> u32 {
+    // Check the right edge first. Trailing source text can reject a line
+    // in constant time even when it starts with a long indentation.
+    let mut end = line.len();
+    let mut hash = false;
+    while end != 0 {
+        end -= 1;
+        let ch = line[end] as u32;
+        if !formats::whitespace(ch) {
+            if hash || ch != 35 { return 0; }
+            hash = true;
+        }
+    }
+    1
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rx_diff_restore(first: u32, second: u32, which: u32) -> u32 {
+    formats::restore_line(&[first, second], which) as u32
+}

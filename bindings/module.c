@@ -11,6 +11,18 @@ extern size_t rx_diff_run(uint32_t, const uint32_t *, size_t,
 extern double rx_diff_score(const uint32_t *, size_t, size_t, size_t, uint32_t);
 #define PASS(v) (v).data, (v).n
 
+/* CPython 3.13-3.15 expose inline access for small exact integers.
+   Negative and noncompact values retain the checked conversion path. */
+static inline unsigned long token_value(PyObject *v) {
+#ifdef PyUnstable_Long_IsCompact
+    if (PyLong_CheckExact(v) && PyUnstable_Long_IsCompact((PyLongObject *)v)) {
+        Py_ssize_t x = PyUnstable_Long_CompactValue((PyLongObject *)v);
+        if (x >= 0) return (unsigned long)x;
+    }
+#endif
+    return PyLong_AsUnsignedLong(v);
+}
+
 static int convert(PyObject *o, Words *v) {
     PyObject *seq = NULL;
     Py_ssize_t n;
@@ -32,7 +44,7 @@ static int convert(PyObject *o, Words *v) {
     if (!v->data) { Py_XDECREF(seq); PyErr_NoMemory(); return -1; }
     if (seq) {
         for (Py_ssize_t i=0; i<n; i++) {
-            unsigned long x = PyLong_AsUnsignedLong(PyTuple_GET_ITEM(seq,i));
+            unsigned long x = token_value(PyTuple_GET_ITEM(seq,i));
             if (x > UINT32_MAX) {
                 Py_DECREF(seq);
                 if (!PyErr_Occurred())
@@ -169,7 +181,15 @@ static PyObject *score(PyObject *self, PyObject *args) {
     PyMem_Free(v.data);
     return PyFloat_FromDouble(r);
 }
+#include "matcher.h"
+#include "formats.h"
+
 static PyMethodDef methods[] = {
+    RX_FORMAT_METHODS
+    {"dense_tuple",dense_tuple,METH_O,NULL},
+    {"index_views",index_views,METH_VARARGS,NULL},
+    {"length_score",(PyCFunction)(void(*)(void))length_score,METH_FASTCALL,NULL},
+    {"block_score",(PyCFunction)(void(*)(void))block_score,METH_FASTCALL,NULL},
     {"run",run,METH_VARARGS,NULL}, {"score",score,METH_VARARGS,NULL}, {NULL}
 };
 static PyModuleDef_Slot slots[] = {
@@ -181,4 +201,11 @@ static PyModuleDef_Slot slots[] = {
 static struct PyModuleDef module={
     PyModuleDef_HEAD_INIT, "_native", NULL, 0, methods, slots
 };
-PyMODINIT_FUNC PyInit__native(void) { return PyModuleDef_Init(&module); }
+PyMODINIT_FUNC PyInit__native(void) {
+    __builtin_cpu_init();
+    if (!__builtin_cpu_supports("x86-64-v3")) {
+        PyErr_SetString(PyExc_ImportError, "rattlex-difflib requires an x86-64-v3 CPU");
+        return NULL;
+    }
+    return PyModuleDef_Init(&module);
+}

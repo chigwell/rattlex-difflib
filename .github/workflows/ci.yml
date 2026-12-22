@@ -107,7 +107,15 @@ jobs:
           "$ORACLE" -B tests/upstream/run.py --control --module difflib --lib .build/lib
           "$ORACLE" -B tests/compat/run.py --capture .build/observations.json
 
-      - name: Build six wheels, install offline and check each Python ABI
+      - name: Install isolated wheel validation tools
+        env:
+          CP314: ${{ steps.cp314.outputs.python-path }}
+        run: |
+          "$CP314" -m venv .build/packaging
+          .build/packaging/bin/python -m pip install --disable-pip-version-check \
+            auditwheel==6.8.2 patchelf==0.19.3.0 twine==7.0.0
+
+      - name: Build and audit six manylinux wheels, install offline and check each Python ABI
         env:
           MODE: release
           RX_ROOT: ../rattlex/rattlex
@@ -120,9 +128,10 @@ jobs:
           PATCH: ${{ steps.patch.outputs.python-path }}
           PATCHT: ${{ steps.patcht.outputs.python-path }}
         run: |
+          export PATH="$PWD/.build/packaging/bin:$PATH"
           for abi in CP314 CP314T CP313 CP313T CP315 CP315T PATCH PATCHT; do
             export PYTHON="${!abi}"
-            options=(--out dist --lib .build/lib --baseline .build/observations.json --report ".build/reports/$abi.json")
+            options=(--manylinux --out dist --lib .build/lib --baseline .build/observations.json --report ".build/reports/$abi.json")
             if [[ $abi == PATCH* ]]; then
               options+=(--check-only)
             else
@@ -134,8 +143,9 @@ jobs:
           cp .build/release/libdifflib.so NOTICE LICENSE-PSF dist/
           "$CP314" -B -c "import sys; sys.path.insert(0, 'tools'); import wheels; open('dist/RATTLEX-NOTICES', 'wb').write(wheels.runtime_notices())"
           cd dist
-          wheels=(*.whl)
+          wheels=(*-manylinux_2_34_x86_64.whl)
           test "${#wheels[@]}" -eq 6
+          twine check --strict "${wheels[@]}"
           sha256sum *.whl libdifflib.so LICENSE-PSF NOTICE RATTLEX-NOTICES > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
 

@@ -1,6 +1,6 @@
 [package]
 name = "rattlex_difflib"
-version = "0.1.0"
+version = "0.1.1"
 
 [toolchain]
 path = "../rattlex/rattlex"

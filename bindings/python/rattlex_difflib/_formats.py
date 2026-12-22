@@ -3,7 +3,8 @@
 from operator import index
 from threading import Lock
 
-from . import SequenceMatcher, _codes, _pack, _run, _unpack
+from ._matcher import SequenceMatcher, _codes, _pack, _run, _unpack
+from ._native import bytes_only, format_lines, line_junk, restore_one
 
 
 def _text(words):
@@ -16,7 +17,7 @@ def IS_LINE_JUNK(line, pat=None):
     if type(line) is not str:
         # Preserve the strip and containment protocols for non-text objects.
         return line.strip() in "#"
-    return bool(_run(12, line)[0])
+    return line_junk(line)
 
 
 def IS_CHARACTER_JUNK(ch, ws=" \t"):
@@ -30,9 +31,14 @@ def restore(delta, which):
     if side not in (1, 2):
         raise ValueError("unknown delta choice (must be 1 or 2): %r" % which)
     for line in delta:
-        prefix = line[:2]
-        if isinstance(prefix, str) and _run(14, prefix, params=(side,))[0]:
-            yield line[2:]
+        result = restore_one(line, side)
+        if result is NotImplemented:
+            # Custom sequence objects can observe both slice operations.
+            prefix = line[:2]
+            if isinstance(prefix, str) and _run(14, prefix, params=(side,))[0]:
+                yield line[2:]
+        elif result is not None:
+            yield result
 
 
 def _format_range_unified(start, stop):
@@ -60,8 +66,15 @@ def _check_types(a, b, *args):
             raise TypeError("all arguments must be str, not: %r" % (value,))
 
 
-def _patch(a, b, headers, n, context):
-    _check_types(a, b, *headers)
+def _patch(a, b, headers, n, context, binary=False):
+    if binary:
+        packed_headers = []
+        for value in headers:
+            packed_headers.append(len(value))
+            packed_headers.extend(value)
+    else:
+        _check_types(a, b, *headers)
+        packed_headers = _pack(headers)
     ops = SequenceMatcher(None, a, b).get_opcodes()
     fractional = isinstance(n, float)
     width = int(n * 1_000_000) if fractional else index(n)
@@ -69,7 +82,7 @@ def _patch(a, b, headers, n, context):
     stream = _run(
         22,
         _codes(ops),
-        _pack(headers),
+        packed_headers,
         params=(width & 0xFFFFFFFF, (width >> 32) & 0xFFFFFFFF, context, fractional),
     )
     # Native control records are literal strings. Body records request a
@@ -80,7 +93,8 @@ def _patch(a, b, headers, n, context):
         size = stream[pos]
         pos += 1
         if size != 0xFFFFFFFF:
-            yield _text(stream[pos : pos + size])
+            literal = stream[pos : pos + size]
+            yield bytes(literal) if binary else _text(literal)
             pos += size
             continue
         side, mark, space, lo, hi, invalid = stream[pos : pos + 6]
@@ -94,7 +108,7 @@ def _patch(a, b, headers, n, context):
                 lo -= 1 << 32
             if hi >= 1 << 31:
                 hi -= 1 << 32
-        prefix = chr(mark) + " " * space
+        prefix = bytes((mark,)) + b" " * space if binary else chr(mark) + " " * space
         for item in (a, b)[side][lo:hi]:
             yield prefix + item
 
@@ -137,6 +151,21 @@ def diff_bytes(
     n=3,
     lineterm=b"\n",
 ):
+    # ASCII/surrogateescape is injective and the built-in patch renderers
+    # emit ASCII control records. Compare exact byte strings directly and
+    # copy their original payloads, bypassing a codec round trip per line.
+    if (
+        (dfunc is unified_diff or dfunc is context_diff)
+        and type(a) in (list, tuple)
+        and type(b) in (list, tuple)
+    ):
+        left, right = tuple(a), tuple(b)
+        headers = fromfile, tofile, fromfiledate, tofiledate, lineterm
+        if bytes_only(left) and bytes_only(right) and bytes_only(headers):
+            yield from _patch(
+                left, right, headers, n, dfunc is context_diff, binary=True
+            )
+            return
     lines = dfunc(
         list(map(_decode, a)),
         list(map(_decode, b)),
@@ -254,6 +283,12 @@ class HtmlDiff:
 
     def _tab_newline_replace(self, fromlines, tolines):
         def normalize(lines):
+            if type(lines) in (list, tuple):
+                lines = tuple(lines)
+                if all(type(x) is str for x in lines):
+                    return format_lines(
+                        lines, None, (max(0, index(self._tabsize)), 0, 0, 0, 0)
+                    )
             return _unpack(
                 _run(17, _pack(lines), params=(max(0, index(self._tabsize)),))
             )
@@ -266,24 +301,15 @@ class HtmlDiff:
             HtmlDiff._default_prefix += 1
         self._prefix = [f"from{prefix}_", f"to{prefix}_"]
         a, b = self._tab_newline_replace(fromlines, tolines)
-        delta = _pack(ndiff(a, b, self._linejunk, self._charjunk))
+        delta = tuple(ndiff(a, b, self._linejunk, self._charjunk))
         width = index(self._wrapcolumn or 0)
         if width < 0:
             raise RecursionError("invalid negative wrapcolumn")
         headers = _pack([fromdesc, todesc, charset or ""])
-        return _text(
-            _run(
-                19,
-                delta,
-                headers,
-                params=(
-                    prefix,
-                    width,
-                    bool(context),
-                    index(numlines),
-                    charset is not None,
-                ),
-            )
+        return format_lines(
+            delta,
+            headers,
+            (prefix, width, bool(context), index(numlines), charset is not None),
         )
 
     def make_table(

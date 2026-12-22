@@ -5,16 +5,16 @@
   "format": 1,
   "package": {
     "name": "difflib_integration",
-    "version": "0.1.0"
+    "version": "0.1.1"
   },
   "packages": {
     "rattlex_difflib": {
       "dependencies": [],
-      "module_sha256": "7ccdba47d72f994f00e8b8bc7bf2bf6ded43406ea38fc60e4cd16340de2707c6",
+      "module_sha256": "a64935479752f11c652e583e2b0dca775c38c95da70c933a56a5acb5bd198c1d",
       "source": {
         "path": ".."
       },
-      "version": "0.1.0"
+      "version": "0.1.1"
     }
   },
   "toolchain": {

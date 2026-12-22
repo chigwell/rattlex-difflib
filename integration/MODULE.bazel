@@ -1,4 +1,4 @@
-module(name = "difflib_integration", version = "0.1.0")
+module(name = "difflib_integration", version = "0.1.1")
 
 # BEGIN rpack dependencies
 bazel_dep(name = "rattlex")

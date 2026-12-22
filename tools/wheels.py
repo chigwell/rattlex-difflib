@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[1]
 NAME = "rattlex_difflib"
 SOURCE = ROOT / "bindings" / "python" / NAME
 REQUIRES = ">=3.13,!=3.14.0,!=3.14.1,<3.16"
+PLATFORM = "manylinux_2_34_x86_64"
+PROJECT = "https://github.com/chigwell/rattlex-difflib"
 
 
 def target():
@@ -73,6 +75,18 @@ def runtime_notices():
     )
 
 
+def description():
+    """Render relative README links as absolute links for package indexes."""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    if not readme.strip():
+        raise RuntimeError("missing project description")
+    return re.sub(
+        r"\]\((?![a-zA-Z]+:|#|/)([^\s)]+)\)",
+        rf"]({PROJECT}/blob/main/\1)",
+        readme,
+    )
+
+
 def payload(tag, release):
     binary = SOURCE / ("_native" + sysconfig.get_config_var("EXT_SUFFIX"))
     files = {
@@ -89,13 +103,32 @@ def payload(tag, release):
     if NAME + "/__init__.pyi" not in files:
         raise RuntimeError("missing public type stub")
     metadata = f"{NAME}-{release}.dist-info"
+    notices = {
+        "LICENSE-PSF": (ROOT / "LICENSE-PSF").read_bytes(),
+        "NOTICE": (ROOT / "NOTICE").read_bytes(),
+        "RATTLEX-NOTICES": runtime_notices(),
+    }
+    if (ROOT / "LICENSE").is_file():
+        notices["LICENSE"] = (ROOT / "LICENSE").read_bytes()
+    for name, content in notices.items():
+        files[f"{metadata}/licenses/{name}"] = content
+    license_headers = "".join(f"License-File: {name}\n" for name in notices)
     files[f"{metadata}/METADATA"] = (
-        "Metadata-Version: 2.1\n"
+        "Metadata-Version: 2.4\n"
         "Name: rattlex-difflib\n"
         f"Version: {release}\n"
         "Summary: Rattlex sequence matching and text differencing for Linux x86-64-v3\n"
-        f"Requires-Python: {REQUIRES}\n\n"
-        "Requires a Linux x86-64-v3 CPU. See the release notes for the tested glibc and CPython builds.\n"
+        f"Requires-Python: {REQUIRES}\n"
+        f"Project-URL: Source, {PROJECT}\n"
+        f"Project-URL: Issues, {PROJECT}/issues\n"
+        "Project-URL: Benchmarks, https://github.com/chigwell/difflib-benchmarks\n"
+        "Classifier: Operating System :: POSIX :: Linux\n"
+        "Classifier: Programming Language :: Python :: 3 :: Only\n"
+        "Classifier: Programming Language :: Python :: Implementation :: CPython\n"
+        "Classifier: Typing :: Typed\n"
+        f"{license_headers}"
+        "Description-Content-Type: text/markdown\n\n"
+        f"{description()}"
     ).encode()
     files[f"{metadata}/WHEEL"] = (
         "Wheel-Version: 1.0\n"
@@ -103,12 +136,6 @@ def payload(tag, release):
         "Root-Is-Purelib: false\n"
         f"Tag: {tag}\n"
     ).encode()
-    files[f"{metadata}/LICENSE-PSF"] = (ROOT / "LICENSE-PSF").read_bytes()
-    files[f"{metadata}/RATTLEX-NOTICES"] = runtime_notices()
-    for license_file in ("LICENSE", "NOTICE"):
-        path = ROOT / license_file
-        if path.is_file():
-            files[f"{metadata}/{license_file}"] = path.read_bytes()
     index = f"{metadata}/RECORD"
     rows = io.StringIO(newline="")
     writer = csv.writer(rows, lineterminator="\n")
@@ -135,20 +162,51 @@ def pack(path, files):
             raise RuntimeError("wheel verification failed")
 
 
+def repair(source, wheel):
+    """Check the ABI before any installs. Reject unexpected bundled libraries."""
+    # Keep the final filename unambiguous, including when an older policy
+    # would also match. auditwheel must accept the selected glibc baseline.
+    subprocess.run(
+        [
+            "auditwheel",
+            "repair",
+            "--plat",
+            PLATFORM,
+            "--only-plat",
+            "--wheel-dir",
+            wheel.parent,
+            source,
+        ],
+        check=True,
+        timeout=120,
+    )
+    with ZipFile(source) as original, ZipFile(wheel) as final:
+        names = {n for n in final.namelist() if not n.endswith("/")}
+        if names != set(original.namelist()):
+            raise RuntimeError("unexpected files after auditwheel repair")
+        for name in names:
+            if not name.endswith(("/WHEEL", "/RECORD")):
+                if original.read(name) != final.read(name):
+                    raise RuntimeError(f"unexpected change to {name} during repair")
+    subprocess.run(["auditwheel", "show", wheel], check=True, timeout=120)
+    subprocess.run(["twine", "check", "--strict", wheel], check=True, timeout=120)
+
+
 SMOKE = """
 import hashlib, importlib.metadata, pathlib, sys, sysconfig
 before = sys._is_gil_enabled()
 import rattlex_difflib as d
+from rattlex_difflib import _native
 if sys._is_gil_enabled() != before or bool(sysconfig.get_config_var("Py_GIL_DISABLED")) == before:
     raise RuntimeError("extension changed or unexpectedly enabled the GIL")
 dist = importlib.metadata.distribution("rattlex-difflib")
 if dist.version != sys.argv[1]:
     raise RuntimeError("wrong installed version")
 root = pathlib.Path(sys.prefix).resolve()
-for item in [d, d._native]:
+for item in [d, _native]:
     if not pathlib.Path(item.__file__).resolve().is_relative_to(root):
         raise RuntimeError("module escaped the fresh virtual environment")
-if hashlib.sha256(pathlib.Path(d._native.__file__).read_bytes()).hexdigest() != sys.argv[2]:
+if hashlib.sha256(pathlib.Path(_native.__file__).read_bytes()).hexdigest() != sys.argv[2]:
     raise RuntimeError("installed extension differs from the wheel")
 if d.SequenceMatcher(None, "abXYcd", "cdZZab").find_longest_match() != d.Match(0,4,2):
     raise RuntimeError("incorrect tie-break")
@@ -194,7 +252,8 @@ def verify(wheel, release, baseline, lib, report, tmp):
         binary_hash = hashlib.sha256(archive.read(extension)).hexdigest()
     run("-I", "-c", SMOKE, release, binary_hash)
     if sys.version_info[:2] == (3, 14) and baseline:
-        run(ROOT / "tests/fuzz/exhaustive.py", timeout=240)
+        for suite in ("exhaustive", "format_paths", "matcher_paths"):
+            run(ROOT / "tests/fuzz" / f"{suite}.py", timeout=240)
     failures = []
     if baseline:
         compat = [ROOT / "tests/compat/run.py", "--baseline", baseline]
@@ -225,6 +284,11 @@ def main():
     )
     parser.add_argument("--report", type=Path, help="path for compatibility JSON")
     parser.add_argument(
+        "--manylinux",
+        action="store_true",
+        help=f"build or check the release wheel for {PLATFORM}",
+    )
+    parser.add_argument(
         "--check-only",
         action="store_true",
         help="install the existing compatible wheel from --out",
@@ -235,14 +299,20 @@ def main():
     tag, release = target(), version()
     output = args.out.resolve()
     output.mkdir(exist_ok=True, parents=True)
-    destination = output / f"{NAME}-{release}-{tag}.whl"
+    source_name = f"{NAME}-{release}-{tag}.whl"
+    destination = output / (
+        source_name.replace("linux_x86_64", PLATFORM) if args.manylinux else source_name
+    )
     if not args.check_only and destination.exists():
         parser.error(f"{destination} exists, choose a fresh --out directory")
     with tempfile.TemporaryDirectory(dir=output, prefix=".verify-") as folder:
         tmp = Path(folder)
         wheel = destination if args.check_only else tmp / destination.name
         if not args.check_only:
-            pack(wheel, payload(tag, release))
+            source = tmp / source_name
+            pack(source, payload(tag, release))
+            if args.manylinux:
+                repair(source, wheel)
         verify(
             wheel,
             release,

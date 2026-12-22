@@ -21,7 +21,9 @@ fn id(ids: &HashMap<u32, usize>, dense: &[usize], key: u32) -> usize {
 impl<'a> Index<'a> {
     pub fn new(b: &'a [u32], junk: &[u32], autojunk: bool) -> Self {
         let mut ids = HashMap::new();
-        let mut dense = vec![0usize; 256];
+        // Interned line IDs fit in a flat table. Keep its extra space
+        // bounded for long Unicode or sparse integer sequences.
+        let mut dense = vec![0usize; b.len().max(256).min(65536)];
         // Zero is a missing token or a chain terminator. Indices in the
         // occurrence lists are offset by one.
         let mut heads = vec![0usize];
@@ -32,7 +34,7 @@ impl<'a> Index<'a> {
             let mut k = id(&ids, &dense, t);
             if k == 0 {
                 k = heads.len();
-                if t < 256 { dense[t as usize] = k; }
+                if (t as usize) < dense.len() { dense[t as usize] = k; }
                 else { ids.insert(t, k); }
                 heads.push(0);
                 counts.push(0);

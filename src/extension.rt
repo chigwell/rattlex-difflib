@@ -8,3 +8,4 @@ mod format_delta;
 mod format_html;
 mod ffi;
 mod close;
+mod format_exports;
