@@ -1,0 +1,9 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+pub mod kernel;
+pub mod matcher;
+pub mod formats;
+pub mod format_delta;
+pub mod format_html;
+pub mod close;

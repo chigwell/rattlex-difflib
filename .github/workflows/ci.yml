@@ -1,0 +1,155 @@
+name: Verify Rattlex difflib
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: package
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: package
+          persist-credentials: false
+
+      - name: Install Rattlex v0.0.2 and Bazel 9.3.1
+        run: |
+          mkdir -p .build/bin .build/lib/test .build/reports
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/chigwell/rattlex/741d7b02e8ea046098685bcced621ff91f52d05b/install.sh -o .build/install.sh
+          echo '6dbc0f9dccc44f07abab194affe930c13d9176877fd33539cc5dcbc1bc4f2bb0  .build/install.sh' | sha256sum -c -
+          bash .build/install.sh v0.0.2 ../rattlex
+          echo 'eae7acffa5e68aac0e41e871648b6c9ddf28dd1fd63d9f9e5f865674a53782d0  ../rattlex/rattlex/build/rattlex' | sha256sum -c -
+          version=$(cat .bazelversion)
+          curl -fsSL --retry 3 "https://releases.bazel.build/$version/release/bazel-$version-linux-x86_64" -o .build/bin/bazel
+          echo '7f775b54bbec487efaf0f49ccda1d2ed02cd34f582edfdd6aeeec76e39ef585c  .build/bin/bazel' | sha256sum -c -
+          chmod +x .build/bin/bazel
+
+      - name: Check AnTT contracts
+        run: |
+          flags=(--jobs=2)
+          flags+=(--lockfile_mode=error)
+          .build/bin/bazel --batch build "${flags[@]}" //verify:all
+
+      - name: Set up CPython 3.14.0
+        id: oracle
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14.0'
+          update-environment: false
+      - name: Set up CPython 3.13
+        id: cp313
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+          update-environment: false
+      - name: Set up CPython 3.13t
+        id: cp313t
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13t'
+          update-environment: false
+      - name: Set up CPython 3.14.2
+        id: cp314
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14.2'
+          update-environment: false
+      - name: Set up CPython 3.14.2t
+        id: cp314t
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14.2t'
+          update-environment: false
+      - name: Set up CPython 3.15
+        id: cp315
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.15'
+          update-environment: false
+      - name: Set up CPython 3.15t
+        id: cp315t
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.15t'
+          update-environment: false
+      - name: Set up CPython 3.14
+        id: patch
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+          update-environment: false
+      - name: Set up CPython 3.14t
+        id: patcht
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14t'
+          update-environment: false
+
+      - name: Record the reference once and validate the test harness
+        env:
+          ORACLE: ${{ steps.oracle.outputs.python-path }}
+        run: |
+          for name in difflib.py test/test_difflib.py test/test_difflib_expect.html; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/python/cpython/v3.14.0/Lib/$name" -o ".build/lib/$name"
+          done
+          "$ORACLE" -B tests/upstream/test_harness.py
+          "$ORACLE" -B tests/upstream/run.py --control --module difflib --lib .build/lib
+          "$ORACLE" -B tests/compat/run.py --capture .build/observations.json
+
+      - name: Build six wheels, install offline and check each Python ABI
+        env:
+          MODE: release
+          RX_ROOT: ../rattlex/rattlex
+          CP313: ${{ steps.cp313.outputs.python-path }}
+          CP313T: ${{ steps.cp313t.outputs.python-path }}
+          CP314: ${{ steps.cp314.outputs.python-path }}
+          CP314T: ${{ steps.cp314t.outputs.python-path }}
+          CP315: ${{ steps.cp315.outputs.python-path }}
+          CP315T: ${{ steps.cp315t.outputs.python-path }}
+          PATCH: ${{ steps.patch.outputs.python-path }}
+          PATCHT: ${{ steps.patcht.outputs.python-path }}
+        run: |
+          for abi in CP314 CP314T CP313 CP313T CP315 CP315T PATCH PATCHT; do
+            export PYTHON="${!abi}"
+            options=(--out dist --lib .build/lib --baseline .build/observations.json --report ".build/reports/$abi.json")
+            if [[ $abi == PATCH* ]]; then
+              options+=(--check-only)
+            else
+              bash tools/build.sh
+            fi
+            "$PYTHON" -B tools/wheels.py "${options[@]}"
+          done
+          bash tools/native.sh
+          cp .build/release/libdifflib.so NOTICE LICENSE-PSF dist/
+          "$CP314" -B -c "import sys; sys.path.insert(0, 'tools'); import wheels; open('dist/RATTLEX-NOTICES', 'wb').write(wheels.runtime_notices())"
+          cd dist
+          wheels=(*.whl)
+          test "${#wheels[@]}" -eq 6
+          sha256sum *.whl libdifflib.so LICENSE-PSF NOTICE RATTLEX-NOTICES > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+
+      - name: Preserve diagnostic reports
+        if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: difflib-compatibility
+          path: package/.build/reports/*.json
+          if-no-files-found: ignore
+
+      - name: Supply the exact binaries to the manual benchmark workflow
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: difflib-linux-x86_64
+          path: package/dist/
+          if-no-files-found: error

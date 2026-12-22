@@ -1,0 +1,26 @@
+#![dialect(Rattlex)]
+// These functions are shared with the proof target, including the tie rule
+// needed when B is visited in reverse position order.
+#[inline]
+#[total]
+pub fn popular(enabled: bool, n: usize, occurrences: usize) -> bool
+    ensures { result ≡ (enabled && leb 200 n && ltb (n / 100 + 1) occurrences) }
+{
+    enabled && n >= 200 && occurrences > n / 100 + 1
+}
+
+#[inline]
+#[total]
+pub fn better(size: usize, a: usize, b: usize, best: usize, x: usize, y: usize) -> bool
+    ensures { result ≡ (ltb best size || (eqb size best && (ltb a x || (eqb a x && ltb b y)))) }
+{
+    size > best || (size == best && (a < x || (a == x && b < y)))
+}
+
+#[inline]
+#[total]
+pub fn adjoining(a: usize, b: usize, size: usize, x: usize, y: usize) -> bool
+    ensures { result ≡ (eqb (a + size) x && eqb (b + size) y) }
+{
+    a <= x && b <= y && x - a == size && y - b == size
+}

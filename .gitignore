@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.so
+.build/
+build/
+dist/
+bazel-*
+*.egg-info/
+.venv/
+*.log

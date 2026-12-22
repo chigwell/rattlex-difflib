@@ -1,0 +1,236 @@
+//! Non-recursive line pairing used by Differ.compare and ndiff. The caller
+//! computes line-level opcodes, including any custom line-junk classification.
+
+use super::formats::{finish, line, offsets, whitespace};
+use super::matcher::{opcodes, ratio};
+use std::cmp::{max, min};
+
+const CUT_OFF: f64 = 0.74999;
+const WINDOW: usize = 10;
+
+fn emit(out: &mut Vec<u32>, mark: u32, text: &[u32]) -> bool {
+    if text.len() > u32::MAX as usize - 2 {
+        return false;
+    }
+    out.push((text.len() + 2) as u32);
+    out.push(mark);
+    out.push(32);
+    out.extend_from_slice(text);
+    true
+}
+
+fn dump(
+    out: &mut Vec<u32>, mark: u32, words: &[u32], index: &[usize], from: usize, to: usize,
+) -> bool {
+    for i in from..to {
+        if !emit(out, mark, line(words, index, i)) {
+            return false;
+        }
+    }
+    true
+}
+
+// Put the smaller unmatched span first. At equal lengths old lines win.
+fn plain(
+    out: &mut Vec<u32>, a: &[u32], ia: &[usize], alo: usize, ahi: usize,
+    b: &[u32], ib: &[usize], blo: usize, bhi: usize,
+) -> bool {
+    if bhi - blo < ahi - alo {
+        dump(out, 43, b, ib, blo, bhi) && dump(out, 45, a, ia, alo, ahi)
+    } else {
+        dump(out, 45, a, ia, alo, ahi) && dump(out, 43, b, ib, blo, bhi)
+    }
+}
+
+// One mark per code point. Copy original whitespace through unchanged spans
+// so that a literal tab aligns the guide and its source in a terminal.
+fn guide(out: &mut Vec<u32>, text: &[u32], ops: &[u32], old: bool) -> bool {
+    let at = out.len();
+    out.push(0);
+    out.push(63);
+    out.push(32);
+    let mut k = 0;
+    let mut end = at;
+    while k + 5 <= ops.len() {
+        let offset = if old { k + 1 } else { k + 3 };
+        let start = ops[offset] as usize;
+        let stop = ops[offset + 1] as usize;
+        if stop > text.len() {
+            return false;
+        }
+        let tag = ops[k];
+        if tag == 0 {
+            for i in start..stop {
+                out.push(if whitespace(text[i]) { text[i] } else { 32 });
+            }
+        } else if start < stop {
+            let mark = if tag == 1 { 94 } else if old { 45 } else { 43 };
+            for _ in start..stop {
+                out.push(mark);
+            }
+            end = out.len();
+        }
+        k += 5;
+    }
+    out.truncate(end);
+    if end > at {
+        return finish(out, at, &[10]);
+    }
+    true
+}
+
+fn paired(out: &mut Vec<u32>, left: &[u32], right: &[u32], junk: &[u32]) -> bool {
+    if left == right {
+        return emit(out, 32, left);
+    }
+    let edits = opcodes(left, right, junk, true);
+    emit(out, 45, left) && guide(out, left, &edits, true)
+        && emit(out, 43, right) && guide(out, right, &edits, false)
+}
+
+fn tagged(out: &mut Vec<u32>, mark: u32, text: &[u32], tags: &[u32]) -> bool {
+    if !emit(out, mark, text) {
+        return false;
+    }
+    let at = out.len();
+    out.extend_from_slice(&[0, 63, 32]);
+    let mut end = at;
+    for i in 0..min(text.len(), tags.len()) {
+        let c = if tags[i] == 32 && whitespace(text[i]) { text[i] } else { tags[i] };
+        out.push(c);
+        if !whitespace(c) {
+            end = out.len();
+        }
+    }
+    out.truncate(end);
+    end == at || finish(out, at, &[10])
+}
+
+pub fn qformat(a: &[u32], b: &[u32], atags: &[u32], btags: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    if tagged(&mut out, 45, a, atags) && tagged(&mut out, 43, b, btags) {
+        out
+    } else {
+        Vec::new()
+    }
+}
+
+struct Selection {
+    left: usize,
+    right: usize,
+    next: usize,
+}
+
+fn step(
+    out: &mut Vec<u32>, a: &[u32], ia: &[usize], alo: usize, ahi: usize,
+    b: &[u32], ib: &[usize], blo: usize, bhi: usize, junk: &[u32], state: &mut Selection,
+) -> bool {
+    let j = state.next;
+    let center = alo + (j - blo);
+    let first = max(center.saturating_sub(WINDOW), state.left);
+    let stop = min(center + WINDOW + 1, ahi);
+    if first >= stop || j >= bhi {
+        state.next = bhi + 1;
+        return plain(out, a, ia, state.left, ahi, b, ib, state.right, bhi);
+    }
+    let target = line(b, ib, j);
+    let mut best = CUT_OFF;
+    let mut chosen = stop;
+    for i in first..stop {
+        let candidate = line(a, ia, i);
+        let total = target.len() + candidate.len();
+        if total != 0 && 2.0 * (min(target.len(), candidate.len()) as f64)
+            / (total as f64) <= best {
+            continue;
+        }
+        let score = ratio(candidate, target, junk, true);
+        if score > best {
+            best = score;
+            chosen = i;
+            if best == 1.0 {
+                break;
+            }
+        }
+    }
+    if chosen < stop {
+        if !plain(out, a, ia, state.left, chosen, b, ib, state.right, j)
+            || !paired(out, line(a, ia, chosen), target, junk) {
+            return false;
+        }
+        state.left = chosen + 1;
+        state.right = j + 1;
+    }
+    state.next += 1;
+    true
+}
+
+fn replace(
+    out: &mut Vec<u32>, a: &[u32], ia: &[usize], alo: usize, ahi: usize,
+    b: &[u32], ib: &[usize], blo: usize, bhi: usize, junk: &[u32],
+) -> bool {
+    let mut state = Selection { left: alo, right: blo, next: blo };
+    while state.next <= bhi {
+        if !step(out, a, ia, alo, ahi, b, ib, blo, bhi, junk, &mut state) {
+            return false;
+        }
+    }
+    true
+}
+
+// Resume once per target line for user-defined Python character predicates.
+// The adapter runs that line's callbacks only when this state is resumed.
+pub fn advance(
+    a: &[u32], b: &[u32], junk: &[u32], left: usize, right: usize, next: usize,
+) -> Vec<u32> {
+    let mut out = vec![0u32; 3];
+    let ia = match offsets(a) { Some(v) => v, None => return Vec::new() };
+    let ib = match offsets(b) { Some(v) => v, None => return Vec::new() };
+    let mut state = Selection { left, right, next };
+    if left > ia.len() || right > next || next > ib.len()
+        || !step(&mut out, a, &ia, 0, ia.len(), b, &ib, 0, ib.len(), junk, &mut state) {
+        return Vec::new();
+    }
+    out[0] = state.left as u32;
+    out[1] = state.right as u32;
+    out[2] = state.next as u32;
+    out
+}
+
+/// Input and output lines use the same packed representation as patch().
+/// For the default ndiff predicate use [32, 9], for Differ() use [].
+pub fn ndiff(codes: &[u32], a: &[u32], b: &[u32], charjunk: &[u32]) -> Vec<u32> {
+    let mut out = Vec::new();
+    if codes.len() % 5 != 0 {
+        return out;
+    }
+    let ia = match offsets(a) {
+        Some(v) => v,
+        None => return out,
+    };
+    let ib = match offsets(b) {
+        Some(v) => v,
+        None => return out,
+    };
+    let mut k = 0;
+    while k < codes.len() {
+        let alo = codes[k + 1] as usize;
+        let ahi = codes[k + 2] as usize;
+        let blo = codes[k + 3] as usize;
+        let bhi = codes[k + 4] as usize;
+        if alo > ahi || ahi > ia.len() || blo > bhi || bhi > ib.len() {
+            return Vec::new();
+        }
+        let ok = match codes[k] {
+            0 => dump(&mut out, 32, a, &ia, alo, ahi),
+            1 => replace(&mut out, a, &ia, alo, ahi, b, &ib, blo, bhi, charjunk),
+            2 => dump(&mut out, 45, a, &ia, alo, ahi),
+            3 => dump(&mut out, 43, b, &ib, blo, bhi),
+            _ => false,
+        };
+        if !ok {
+            return Vec::new();
+        }
+        k += 5;
+    }
+    out
+}

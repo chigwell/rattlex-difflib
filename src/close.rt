@@ -1,0 +1,129 @@
+//! Native get_close_matches for a pool of strings. The fixed query is B;
+//! matching is directional. The packed strings are [length, code points...].
+
+use super::matcher::{Index, score};
+use std::cmp::min;
+
+#[derive(Clone, Copy)]
+struct Hit {
+    value: f64,
+    position: u32,
+    start: usize,
+    end: usize,
+}
+
+// heapq.nlargest compares (ratio, string) in descending order. Repeated equal
+// strings keep their original positions, including ties at the top-n cutoff.
+fn better(a: Hit, b: Hit, pool: &[u32]) -> bool {
+    if a.value != b.value {
+        return a.value > b.value;
+    }
+    let na = a.end - a.start;
+    let nb = b.end - b.start;
+    for i in 0..min(na, nb) {
+        let x = pool[a.start + i];
+        let y = pool[b.start + i];
+        if x != y {
+            return x > y;
+        }
+    }
+    if na != nb { na > nb } else { a.position < b.position }
+}
+
+// Keep the lowest-ranking accepted candidate at the root. The same sift-down
+// also sorts the final heap in place from best to worst.
+fn sink(heap: &mut [Hit], len: usize, pool: &[u32]) {
+    let mut parent = 0;
+    while parent < len / 2 {
+        let mut child = parent * 2 + 1;
+        if child + 1 < len && better(heap[child], heap[child + 1], pool) {
+            child += 1;
+        }
+        if !better(heap[parent], heap[child], pool) {
+            break;
+        }
+        heap.swap(parent, child);
+        parent = child;
+    }
+}
+
+fn retain(heap: &mut Vec<Hit>, hit: Hit, n: usize, pool: &[u32]) {
+    if heap.len() == n {
+        if better(hit, heap[0], pool) {
+            heap[0] = hit;
+            sink(heap, n, pool);
+        }
+        return;
+    }
+    let mut child = heap.len();
+    heap.push(hit);
+    while child > 0 {
+        let parent = (child - 1) / 2;
+        if !better(heap[parent], heap[child], pool) {
+            break;
+        }
+        heap.swap(parent, child);
+        child = parent;
+    }
+}
+
+/// Return original candidate indices. A malformed pool, invalid cutoff or
+/// zero limit returns no indices. The Python wrapper validates arguments.
+pub fn get_close_matches(word: &[u32], pool: &[u32], n: usize, cutoff: f64) -> Vec<u32> {
+    if n == 0 || pool.is_empty() || pool.len() > u32::MAX as usize
+        || !(0.0 <= cutoff && cutoff <= 1.0) {
+        return Vec::new();
+    }
+    let index = Index::new(word, &[], true);
+    let mut heap: Vec<Hit> = Vec::new();
+    let mut pos = 0;
+    let mut cursor = 0;
+    while cursor < pool.len() {
+        let len = pool[cursor] as usize;
+        let start = cursor + 1;
+        if len > pool.len() - start {
+            return Vec::new();
+        }
+        cursor = start + len;
+        let candidate = &pool[start..cursor];
+        let total = len + word.len();
+        let position = pos;
+        pos += 1;
+        let threshold = if heap.len() == n && heap[0].value > cutoff {
+            heap[0].value
+        } else { cutoff };
+        // Keep equal scores for the lexical tie-break. These are upper
+        // bounds even when popularity filtering removes every anchor.
+        if score(min(len, word.len()), total) < threshold {
+            continue;
+        }
+        let value = if candidate == word {
+            1.0
+        } else {
+            let common = index.quick_count(candidate);
+            if score(common, total) < threshold { continue; }
+            let mut matched = 0;
+            if common > 0 {
+                for (_, _, count) in index.blocks(candidate) {
+                    matched += count;
+                }
+            }
+            score(matched, total)
+        };
+        if value >= threshold {
+            let hit = Hit { value, position, start, end: cursor };
+            retain(&mut heap, hit, n, pool);
+        }
+    }
+    let mut remaining = heap.len();
+    while remaining > 1 {
+        remaining -= 1;
+        heap.swap(0, remaining);
+        sink(&mut heap, remaining, pool);
+    }
+    let mut result = Vec::with_capacity(heap.len());
+    for hit in heap {
+        result.push(hit.position);
+    }
+    result
+}

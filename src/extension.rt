@@ -1,0 +1,10 @@
+#![dialect(Rust)]
+#![targets("x86_64-linux")]
+
+mod kernel;
+mod matcher;
+mod formats;
+mod format_delta;
+mod format_html;
+mod ffi;
+mod close;

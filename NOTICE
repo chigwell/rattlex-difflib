@@ -1,0 +1,11 @@
+rattlex-difflib
+
+Parts of the formatting templates, public interface, behavior and tests
+are adapted from CPython v3.14.0, Lib/difflib.py and Lib/test/test_difflib.py.
+Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
+See LICENSE-PSF. The matcher and renderers are reimplemented in Rattlex
+with a CPython adapter, packed token buffers and separate test harness.
+
+The linked runtime comes from chigwell/rattlex v0.0.2. Its license, notices
+and third-party library terms are collected in the binary distribution.
+The source checkout uses the toolchain's original license files.

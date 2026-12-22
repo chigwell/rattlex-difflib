@@ -1,0 +1,498 @@
+//! Line formats over Unicode code points, including unpaired surrogates.
+//! Packed lines are repeated [length, code points...] records. An empty line
+//! is [0], distinct from an empty stream. No terminator is inferred.
+//!
+//! Opcodes use five words [tag, a0, a1, b0, b1]. Tags are equal (0),
+//! replace (1), delete (2), insert (3), end-of-group (4, output only).
+//! Coordinates are half open. Only the signed variants can return negative
+//! coordinates, encoded as two's-complement words for compatibility.
+
+use std::cmp::{max, min};
+
+const EQUAL: u32 = 0;
+const REPLACE: u32 = 1;
+const DELETE: u32 = 2;
+const INSERT: u32 = 3;
+const END: u32 = 4;
+
+#[derive(Clone, Copy)]
+struct Edit {
+    tag: u32,
+    a0: i64,
+    a1: i64,
+    b0: i64,
+    b1: i64,
+}
+
+impl Edit {
+    fn first(self, n: i64) -> Edit {
+        Edit { a1: min(self.a1, self.a0 + n), b1: min(self.b1, self.b0 + n), ..self }
+    }
+
+    fn last(self, n: i64) -> Edit {
+        Edit { a0: max(self.a0, self.a1 - n), b0: max(self.b0, self.b1 - n), ..self }
+    }
+}
+
+fn end_group(out: &mut Vec<Edit>) {
+    out.push(Edit { tag: END, a0: 0, a1: 0, b0: 0, b1: 0 });
+}
+
+// Keep coordinates signed until the last step. In particular, n < 0 can
+// produce reversed ranges. Never use these values for unchecked indexing.
+fn groups(codes: &[u32], context: i64, scale: i64) -> Vec<Edit> {
+    let n = min(u32::MAX as i64 * scale, max(-(i32::MAX as i64) * scale, context));
+    let mut out = Vec::new();
+    if codes.len() % 5 != 0 {
+        return out;
+    }
+    let mut start = 0;
+    let mut pos = 0;
+    loop {
+        let mut op = if codes.is_empty() {
+            // The reference uses one synthetic equal opcode for empty inputs.
+            Edit { tag: EQUAL, a0: 0, a1: scale, b0: 0, b1: scale }
+        } else {
+            Edit {
+                tag: codes[pos], a0: codes[pos + 1] as i64 * scale, a1: codes[pos + 2] as i64 * scale,
+                b0: codes[pos + 3] as i64 * scale, b1: codes[pos + 4] as i64 * scale,
+            }
+        };
+        if op.tag > INSERT || op.a0 > op.a1 || op.b0 > op.b1 {
+            return Vec::new();
+        }
+        if op.tag == EQUAL {
+            if pos == 0 {
+                op = op.last(n);
+            }
+            if pos + 5 >= codes.len() {
+                op = op.first(n);
+            }
+            if op.a1 - op.a0 > n + n {
+                out.push(op.first(n));
+                end_group(&mut out);
+                start = out.len();
+                op = op.last(n);
+            }
+        }
+        out.push(op);
+        pos += 5;
+        if pos >= codes.len() {
+            break;
+        }
+    }
+    if out.len() == start + 1 && out[start].tag == EQUAL {
+        out.pop();
+    } else {
+        end_group(&mut out);
+    }
+    out
+}
+
+pub fn grouped_signed(codes: &[u32], n: i64) -> Vec<u32> {
+    let mut result = Vec::new();
+    for op in groups(codes, n, 1) {
+        result.push(op.tag);
+        result.push(op.a0 as u32);
+        result.push(op.a1 as u32);
+        result.push(op.b0 as u32);
+        result.push(op.b1 as u32);
+    }
+    result
+}
+
+pub fn grouped(codes: &[u32], n: usize) -> Vec<u32> {
+    grouped_signed(codes, min(n, u32::MAX as usize) as i64)
+}
+
+// Build an index once so that the context format can revisit a group without
+// re-scanning the input. Validate framing before exposing any fragment.
+pub(super) fn offsets(words: &[u32]) -> Option<Vec<usize>> {
+    let mut index = Vec::new();
+    let mut at = 0;
+    while at < words.len() {
+        let length = words[at] as usize;
+        if length > words.len() - at - 1 {
+            return None;
+        }
+        index.push(at);
+        at += length + 1;
+    }
+    Some(index)
+}
+
+pub(super) fn line<'a>(words: &'a [u32], index: &[usize], i: usize) -> &'a [u32] {
+    let at = index[i];
+    &words[at + 1..at + 1 + words[at] as usize]
+}
+
+pub(super) fn ascii(out: &mut Vec<u32>, literal: &str) {
+    for b in literal.bytes() {
+        out.push(b as u32);
+    }
+}
+
+pub(super) fn number(out: &mut Vec<u32>, value: i64) {
+    let mut x = value;
+    if x < 0 {
+        out.push(45);
+        x = -x;
+    }
+    let mut divisor = 1i64;
+    while divisor <= x / 10 {
+        divisor *= 10;
+    }
+    while divisor != 0 {
+        out.push(48 + ((x / divisor) % 10) as u32);
+        divisor /= 10;
+    }
+}
+
+// Empty ranges refer to the previous line. Context ranges include the last
+// line number, while unified ranges include the length.
+// Python formatting also exposes non-integer widths in hunk headers before
+// its first non-integer slice raises TypeError. This extra precision is only
+// used by the binding for those non-standard calls.
+const FRACTION_SCALE: i64 = 1000000;
+
+fn coordinate(out: &mut Vec<u32>, value: i64, scale: i64, decimal: bool) {
+    if scale == 1 || !decimal {
+        number(out, value / scale);
+        return;
+    }
+    let mut x = value;
+    if x < 0 {
+        out.push(45);
+        x = -x;
+    }
+    number(out, x / scale);
+    out.push(46);
+    let mut d = scale / 10;
+    while d > 0 {
+        out.push(48 + (x / d % 10) as u32);
+        if x % d == 0 {
+            break;
+        }
+        d /= 10;
+    }
+}
+
+fn append_range(out: &mut Vec<u32>, start: i64, stop: i64, context: bool, scale: i64) {
+    let count = stop - start;
+    coordinate(out, if count == 0 { start } else { start + scale }, scale, start % scale != 0);
+    if count > scale || (!context && count < scale) {
+        out.push(44);
+        coordinate(out, if context { stop } else { count }, scale, start % scale != 0 || stop % scale != 0);
+    }
+}
+
+pub fn range(start: usize, stop: usize, context: bool) -> Vec<u32> {
+    let mut out = Vec::new();
+    if start <= u32::MAX as usize && stop <= u32::MAX as usize {
+        append_range(&mut out, start as i64, stop as i64, context, 1);
+    }
+    out
+}
+
+pub(super) fn finish(out: &mut Vec<u32>, at: usize, term: &[u32]) -> bool {
+    out.extend_from_slice(term);
+    let len = out.len() - at - 1;
+    if len > u32::MAX as usize {
+        return false;
+    }
+    out[at] = len as u32;
+    true
+}
+
+fn header(out: &mut Vec<u32>, prefix: &str, file: &[u32], date: &[u32], term: &[u32]) -> bool {
+    let at = out.len();
+    out.push(0);
+    ascii(out, prefix);
+    out.extend_from_slice(file);
+    if !date.is_empty() {
+        out.push(9);
+        out.extend_from_slice(date);
+    }
+    finish(out, at, term)
+}
+
+fn bound(offset: i64, length: usize) -> usize {
+    if offset < 0 {
+        max(length as i64 + offset, 0) as usize
+    } else {
+        min(offset as usize, length)
+    }
+}
+
+fn body(
+    out: &mut Vec<u32>, words: &[u32], index: &[usize], lo: i64, hi: i64,
+    mark: u32, context: bool, plan: bool, side: u32, scale: i64,
+) -> bool {
+    if plan {
+        // Deferred Python slice. Prefix and side are fixed by the same
+        // renderer as the native path, without flattening the whole input.
+        let fractional = lo % scale != 0 || hi % scale != 0;
+        out.extend_from_slice(&[u32::MAX, side, mark, context as u32,
+            (lo / scale) as u32, (hi / scale) as u32, fractional as u32]);
+        return true;
+    }
+    let extra = if context { 2 } else { 1 };
+    for i in bound(lo, index.len())..bound(hi, index.len()) {
+        let text = line(words, index, i);
+        if text.len() > u32::MAX as usize - extra {
+            return false;
+        }
+        out.push((text.len() + extra) as u32);
+        out.push(mark);
+        if context {
+            out.push(32);
+        }
+        out.extend_from_slice(text);
+    }
+    true
+}
+
+fn unified(
+    out: &mut Vec<u32>, cluster: &[Edit], term: &[u32],
+    a: &[u32], ia: &[usize], b: &[u32], ib: &[usize], plan: bool, scale: i64,
+) -> bool {
+    let first = cluster[0];
+    let last = cluster[cluster.len() - 1];
+    let at = out.len();
+    out.push(0);
+    ascii(out, "@@ -");
+    append_range(out, first.a0, last.a1, false, scale);
+    ascii(out, " +");
+    append_range(out, first.b0, last.b1, false, scale);
+    ascii(out, " @@");
+    if !finish(out, at, term) {
+        return false;
+    }
+    for op in cluster {
+        if op.tag != INSERT {
+            let mark = if op.tag == EQUAL { 32 } else { 45 };
+            if !body(out, a, ia, op.a0, op.a1, mark, false, plan, 0, scale) {
+                return false;
+            }
+        }
+        if op.tag == INSERT || op.tag == REPLACE {
+            if !body(out, b, ib, op.b0, op.b1, 43, false, plan, 1, scale) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn context_half(
+    out: &mut Vec<u32>, cluster: &[Edit], term: &[u32],
+    words: &[u32], index: &[usize], old: bool, plan: bool, scale: i64,
+) -> bool {
+    let first = cluster[0];
+    let last = cluster[cluster.len() - 1];
+    let at = out.len();
+    out.push(0);
+    if old {
+        ascii(out, "*** ");
+        append_range(out, first.a0, last.a1, true, scale);
+        ascii(out, " ****");
+    } else {
+        ascii(out, "--- ");
+        append_range(out, first.b0, last.b1, true, scale);
+        ascii(out, " ----");
+    }
+    if !finish(out, at, term) {
+        return false;
+    }
+    // A one-sided change still emits both range headers. Its unchanged half
+    // contributes no body, including any equal lines bordering the change.
+    let skip = if old { INSERT } else { DELETE };
+    let mut changed = false;
+    for op in cluster {
+        if op.tag != EQUAL && op.tag != skip {
+            changed = true;
+            break;
+        }
+    }
+    if changed {
+        for op in cluster {
+            if op.tag != skip {
+                let mark = match op.tag {
+                    EQUAL => 32,
+                    REPLACE => 33,
+                    DELETE => 45,
+                    _ => 43,
+                };
+                let (lo, hi) = if old { (op.a0, op.a1) } else { (op.b0, op.b1) };
+                if !body(out, words, index, lo, hi, mark, true, plan, (!old) as u32, scale) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Headers contain exactly five packed records, in this order:
+/// fromfile, tofile, fromfiledate, tofiledate, lineterm.
+/// Invalid record framing produces no output.
+fn render_patch(
+    codes: &[u32], a: &[u32], b: &[u32], headers: &[u32], n: i64, context: bool,
+    plan: bool, scale: i64,
+) -> Vec<u32> {
+    let mut out = Vec::new();
+    let ops = groups(codes, n, scale);
+    if ops.is_empty() {
+        return out;
+    }
+    let ih = match offsets(headers) {
+        Some(v) => v,
+        None => return out,
+    };
+    if ih.len() != 5 {
+        return out;
+    }
+    let ia = match offsets(a) {
+        Some(v) => v,
+        None => return out,
+    };
+    let ib = match offsets(b) {
+        Some(v) => v,
+        None => return out,
+    };
+    let term = line(headers, &ih, 4);
+    let old = if context { "*** " } else { "--- " };
+    let new = if context { "--- " } else { "+++ " };
+    if !header(&mut out, old, line(headers, &ih, 0), line(headers, &ih, 2), term)
+        || !header(&mut out, new, line(headers, &ih, 1), line(headers, &ih, 3), term) {
+        return Vec::new();
+    }
+    let mut start = 0;
+    for i in 0..ops.len() {
+        if ops[i].tag == END {
+            let cluster = &ops[start..i];
+            if context {
+                let at = out.len();
+                out.push(0);
+                ascii(&mut out, "***************");
+                if !finish(&mut out, at, term)
+                    || !context_half(&mut out, cluster, term, a, &ia, true, plan, scale)
+                    || !context_half(&mut out, cluster, term, b, &ib, false, plan, scale) {
+                    return Vec::new();
+                }
+            } else if !unified(&mut out, cluster, term, a, &ia, b, &ib, plan, scale) {
+                return Vec::new();
+            }
+            start = i + 1;
+        }
+    }
+    out
+}
+
+pub fn patch_signed(
+    codes: &[u32], a: &[u32], b: &[u32], headers: &[u32], n: i64, context: bool,
+) -> Vec<u32> {
+    render_patch(codes, a, b, headers, n, context, false, 1)
+}
+
+pub fn patch_plan(codes: &[u32], headers: &[u32], n: i64, context: bool, decimal: bool) -> Vec<u32> {
+    let scale = if decimal { FRACTION_SCALE } else { 1 };
+    render_patch(codes, &[], &[], headers, n, context, true, scale)
+}
+
+pub fn patch(
+    codes: &[u32], a: &[u32], b: &[u32], headers: &[u32], n: usize, context: bool,
+) -> Vec<u32> {
+    patch_signed(codes, a, b, headers, min(n, u32::MAX as usize) as i64, context)
+}
+
+// Python includes the four ASCII information separators in str.isspace().
+pub(super) fn whitespace(ch: u32) -> bool {
+    (ch >= 9 && ch <= 13) || (ch >= 28 && ch <= 32) || ch == 0x85
+        || ch == 0xa0 || ch == 0x1680 || (ch >= 0x2000 && ch <= 0x200a)
+        || ch == 0x2028 || ch == 0x2029 || ch == 0x202f || ch == 0x205f || ch == 0x3000
+}
+
+pub fn is_line_junk(line: &[u32]) -> bool {
+    let mut hash = false;
+    for &ch in line {
+        if !whitespace(ch) {
+            if hash || ch != 35 {
+                return false;
+            }
+            hash = true;
+        }
+    }
+    true
+}
+
+pub fn is_character_junk(ch: u32) -> bool {
+    ch == 32 || ch == 9
+}
+
+/// The Python predicate is substring membership, including empty strings.
+pub fn is_character_junk_in(ch: &[u32], ws: &[u32]) -> bool {
+    if ch.len() > ws.len() {
+        return false;
+    }
+    for first in 0..(ws.len() - ch.len() + 1) {
+        if &ws[first..first + ch.len()] == ch {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn restore_line(line: &[u32], which: u32) -> bool {
+    if line.len() < 2 || line[1] != 32 || (which != 1 && which != 2) {
+        return false;
+    }
+    line[0] == 32 || (which == 1 && line[0] == 45) || (which == 2 && line[0] == 43)
+}
+
+pub fn restore(lines: &[u32], which: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    if which != 1 && which != 2 {
+        return out;
+    }
+    let mut at = 0;
+    while at < lines.len() {
+        let len = lines[at] as usize;
+        at += 1;
+        if len > lines.len() - at {
+            return Vec::new();
+        }
+        if restore_line(&lines[at..at + len], which) {
+            out.push((len - 2) as u32);
+            out.extend_from_slice(&lines[at + 2..at + len]);
+        }
+        at += len;
+    }
+    out
+}
+
+/// ASCII with surrogateescape preserves all bytes without interpreting UTF-8.
+pub fn decode_bytes(data: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(data.len());
+    for &byte in data {
+        if byte > 255 { return Vec::new(); }
+        out.push(if byte < 128 { byte } else { byte + 0xdc00 });
+    }
+    out
+}
+
+/// A nonempty input returning an empty buffer denotes a codec error. The
+/// binding asks CPython to construct the exact exception for that input.
+pub fn encode_bytes(data: &[u32]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(data.len());
+    for &ch in data {
+        if ch < 128 {
+            out.push(ch);
+        } else if ch >= 0xdc80 && ch <= 0xdcff {
+            out.push(ch - 0xdc00);
+        } else {
+            return Vec::new();
+        }
+    }
+    out
+}

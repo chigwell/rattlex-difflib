@@ -1,0 +1,14 @@
+load("@rattlex//bazel:rules.bzl", "rattlex_binary")
+
+# This consumer checks the runtime API. The library's AnTT checks are separate.
+rattlex_binary(
+    name = "smoke",
+    root = "main.rt",
+    srcs = ["main.rt"],
+    o3 = True,
+    proved = False,
+    deps = [
+        "@rattlex//library/std",
+        "@rattlex_difflib//:rattlex_difflib",
+    ],
+)

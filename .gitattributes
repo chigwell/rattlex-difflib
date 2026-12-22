@@ -1,0 +1,2 @@
+# Preserve the exact user-supplied test catalogue and its SHA-256.
+tests/compat/catalogue.md -text whitespace=-blank-at-eof

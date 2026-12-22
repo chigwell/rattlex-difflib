@@ -1,0 +1,80 @@
+//! No Python objects cross this boundary. A short destination is untouched.
+use super::{format_delta, format_html, formats, matcher};
+use std::alloc::Heap;
+
+#[global_allocator]
+static HEAP: Heap = Heap;
+
+fn flatten(v: &[(usize,usize,usize)]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for &(i,j,k) in v { out.extend_from_slice(&[i as u32,j as u32,k as u32]); }
+    out
+}
+
+fn blocks(words: &[u32]) -> Vec<(usize,usize,usize)> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i+3 <= words.len() {
+        v.push((words[i] as usize, words[i+1] as usize, words[i+2] as usize));
+        i += 3;
+    }
+    v
+}
+
+fn dispatch(op: u32, a:&[u32], b:&[u32], c:&[u32], d:&[u32], p:&[u32]) -> Vec<u32> {
+    if p.len() < 5 { return Vec::new(); }
+    let signed = if p[0] >= 2147483648 { p[0] as i64 - 4294967296 } else { p[0] as i64 };
+    match op {
+        0 => {
+            let index = matcher::Index::new(b,c,p[0]!=0);
+            flatten(&[index.longest(a,p[1] as usize,p[2] as usize,p[3] as usize,p[4] as usize)])
+        }
+        1 => flatten(&matcher::matching(a,b,c,p[0]!=0)),
+        2 => matcher::edits(&blocks(a)),
+        3 => vec![matcher::Index::new(b,&[],false).quick_count(a) as u32],
+        4 => matcher::opcodes(a,b,c,p[0]!=0),
+        5 => matcher::positions(b,c,p[0]!=0),
+        6 => matcher::ranked(a,p[0] as usize),
+        7 => super::close::get_close_matches(a,b,p[0] as usize,
+            f64::from_bits(p[1] as u64 | ((p[2] as u64) << 32))),
+        10 => formats::grouped_signed(a,signed),
+        11 => formats::patch_signed(a,b,c,d,signed,p[1]!=0),
+        12 => vec![formats::is_line_junk(a) as u32],
+        13 => vec![formats::is_character_junk_in(a,b) as u32],
+        14 => vec![formats::restore_line(a,p[0]) as u32],
+        15 => formats::range(p[0] as usize,p[1] as usize,p[2]!=0),
+        16 => format_delta::ndiff(a,b,c,d),
+        17 => format_html::normalize(a,p[0] as usize),
+        18 => format_html::mdiff(a,p[0]!=0,p[1] as usize),
+        19 => format_html::html(a,b,p[0] as usize,p[1] as usize,p[2]!=0,p[3] as usize,p[4]!=0),
+        20 => format_delta::qformat(a,b,c,d),
+        21 => format_delta::advance(a,b,c,p[0] as usize,p[1] as usize,p[2] as usize),
+        22 => formats::patch_plan(a,b,((p[1] as i64) << 32) | (p[0] as i64),p[2]!=0,p[3]!=0),
+        23 => formats::decode_bytes(a),
+        24 => formats::encode_bytes(a),
+        _ => Vec::new(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rx_diff_run(op:u32, a:&[u32], b:&[u32], c:&[u32], d:&[u32], p:&[u32], out:&mut [u32]) -> usize {
+    let v = dispatch(op,a,b,c,d,p);
+    if v.len() <= out.len() { out[..v.len()].copy_from_slice(&v); }
+    v.len()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rx_diff_score(words:&[u32], n:usize, m:usize, kind:u32) -> f64 {
+    let mut hits = 0;
+    if kind == 0 {
+        let mut k = 2;
+        while k < words.len() { hits += words[k] as usize; k += 3; }
+    } else if kind == 1 && !words.is_empty() { hits = words[0] as usize; }
+    else { hits = n.min(m); }
+    matcher::score(hits, n+m)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rx_diff_ratio(a:&[u32], b:&[u32], autojunk:u32) -> f64 {
+    matcher::ratio(a,b,&[],autojunk != 0)
+}

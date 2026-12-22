@@ -1,0 +1,8 @@
+module(name = "difflib_integration", version = "0.1.0")
+
+# BEGIN rpack dependencies
+bazel_dep(name = "rattlex")
+local_path_override(module_name = "rattlex", path = "../../rattlex/rattlex")
+bazel_dep(name = "rattlex_difflib")
+local_path_override(module_name = "rattlex_difflib", path = "..")
+# END rpack dependencies
